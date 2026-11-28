@@ -1,7 +1,9 @@
+#include <cppgc/platform.h>
+#include <libplatform/libplatform.h>
 #include <node.h>
 #include <uv.h>
-#include <libplatform/libplatform.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -11,13 +13,15 @@ int main(int argc, char** argv) {
   argv = uv_setup_args(argc, argv);
   std::vector<std::string> args(argv, argv + argc);
 
+  const uint32_t init_flags =
+      node::ProcessInitializationFlags::kNoInitializeV8 |
+      node::ProcessInitializationFlags::kNoInitializeNodeV8Platform |
+      node::ProcessInitializationFlags::kDisableNodeOptionsEnv |
+      node::ProcessInitializationFlags::kNoInitializeCppgc;
+
   auto init_result = node::InitializeOncePerProcess(
       args,
-      {
-          node::ProcessInitializationFlags::kNoInitializeV8,
-          node::ProcessInitializationFlags::kNoInitializeNodeV8Platform,
-          node::ProcessInitializationFlags::kDisableNodeOptionsEnv,
-      });
+      static_cast<node::ProcessInitializationFlags::Flags>(init_flags));
 
   for (const std::string& err : init_result->errors()) {
     std::fprintf(stderr, "[smoke] init error: %s\n", err.c_str());
@@ -29,6 +33,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<node::MultiIsolatePlatform> platform =
       node::MultiIsolatePlatform::Create(2);
   v8::V8::InitializePlatform(platform.get());
+  cppgc::InitializeProcess(platform->GetPageAllocator());
   v8::V8::Initialize();
 
   int exit_code = 0;
@@ -76,6 +81,7 @@ int main(int argc, char** argv) {
 
   std::printf("[smoke] libuv=%s\n", uv_version_string());
 
+  cppgc::ShutdownProcess();
   v8::V8::Dispose();
   v8::V8::DisposePlatform();
   node::TearDownOncePerProcess();

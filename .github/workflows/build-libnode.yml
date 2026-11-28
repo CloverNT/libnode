@@ -133,16 +133,15 @@ jobs:
           CXX: "ccache g++"
           CCACHE_MAXSIZE: "2G"
           CCACHE_COMPRESS: "1"
-          CFLAGS: "-g1 -gz=zlib"
-          CXXFLAGS: "-g1 -gz=zlib"
+          CFLAGS: "-g1"
+          CXXFLAGS: "-g1"
         run: |
           cd node-src
           ./configure \
             --shared \
             --dest-cpu="${{ matrix.arch }}" \
             --dest-os=linux \
-            --without-npm \
-            --without-corepack
+            --without-npm
           make -j"$(nproc)"
           ccache -s || true
 
@@ -150,9 +149,13 @@ jobs:
         if: matrix.os == 'win'
         shell: pwsh
         run: |
-          $env:CL = "/WX-"
+          if ([int]"${{ needs.prepare.outputs.node_major }}" -ge 24) {
+            $env:CL = "/WX- /clang:-Wno-error /clang:-Wno-incompatible-pointer-types"
+          } else {
+            $env:CL = "/WX-"
+          }
           Push-Location node-src
-          cmd.exe /c ".\vcbuild.bat ${{ matrix.arch }} dll no-cctest nonpm nocorepack"
+          cmd.exe /c ".\vcbuild.bat ${{ matrix.arch }} dll no-cctest nonpm"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
