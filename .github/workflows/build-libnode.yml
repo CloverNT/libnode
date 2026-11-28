@@ -89,24 +89,31 @@ jobs:
             xz-utils
 
       - name: Restore ccache (Linux)
+        id: ccache-restore
         if: matrix.os == 'linux'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}
+          key: ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-${{ github.run_id }}
           restore-keys: |
+            ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-
             ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-
 
-      - name: Ensure NASM is installed (Windows x64)
-        if: matrix.os == 'win' && matrix.arch == 'x64'
+      - name: Ensure Windows build tools & Rust target
+        if: matrix.os == 'win'
         shell: pwsh
         run: |
-          $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
-          if (-not $nasmCmd -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
-            choco install -y nasm --no-progress
+          if ("${{ matrix.arch }}" -eq "x64") {
+            $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
+            if (-not $nasmCmd -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install -y nasm --no-progress
+            }
+            if (Test-Path "C:\Program Files\NASM") {
+              "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
           }
-          if (Test-Path "C:\Program Files\NASM") {
-            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          if ("${{ matrix.arch }}" -eq "arm64" -and (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            rustup target add aarch64-pc-windows-msvc
           }
 
       - name: Clone Node.js (${{ needs.prepare.outputs.node_version }})
@@ -150,9 +157,9 @@ jobs:
         shell: pwsh
         run: |
           if ([int]"${{ needs.prepare.outputs.node_major }}" -ge 24) {
-            $env:CL = "/WX- /clang:-Wno-error /clang:-Wno-incompatible-pointer-types"
+            $env:CL = "/WX- /w /clang:-Wno-error /clang:-Wno-incompatible-pointer-types"
           } else {
-            $env:CL = "/WX-"
+            $env:CL = "/WX- /w"
           }
           Push-Location node-src
           cmd.exe /c ".\vcbuild.bat ${{ matrix.arch }} dll no-cctest nonpm"
@@ -232,6 +239,13 @@ jobs:
           path: dist/*
           if-no-files-found: error
           retention-days: 7
+
+      - name: Save ccache (Linux)
+        if: always() && matrix.os == 'linux'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.ccache-restore.outputs.cache-primary-key }}
 
   release:
     name: Publish GitHub Release
