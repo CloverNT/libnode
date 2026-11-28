@@ -1,0 +1,326 @@
+name: Build and Release libnode
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_version:
+        description: "Node.js version to build (e.g. v26.13.1, 24.x, lts, latest)"
+        required: true
+        default: "lts"
+        type: string
+      triplets:
+        description: "Target triplets to build ('all' or comma-separated: win-x64,win-arm64,linux-x64,linux-arm64)"
+        required: false
+        default: "all"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Version & Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      node_version: ${{ steps.resolve.outputs.node_version }}
+      node_version_bare: ${{ steps.resolve.outputs.node_version_bare }}
+      node_major: ${{ steps.resolve.outputs.node_major }}
+      vs2026_supported: ${{ steps.resolve.outputs.vs2026_supported }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve Node.js version and build matrix
+        id: resolve
+        run: |
+          python3 scripts/resolve_version.py \
+            --version "${{ inputs.node_version }}" \
+            --triplets "${{ inputs.triplets }}"
+
+  build:
+    name: Build (${{ matrix.triplet }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Reclaim runner disk space (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux build dependencies
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            binutils \
+            ccache \
+            cmake \
+            ninja-build \
+            pkg-config \
+            xz-utils
+
+      - name: Restore ccache (Linux)
+        if: matrix.os == 'linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}
+          restore-keys: |
+            ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-
+
+      - name: Ensure NASM is installed (Windows x64)
+        if: matrix.os == 'win' && matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $nasmCmd = Get-Command nasm -ErrorAction SilentlyContinue
+          if (-not $nasmCmd -and -not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+            choco install -y nasm --no-progress
+          }
+          if (Test-Path "C:\Program Files\NASM") {
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+
+      - name: Clone Node.js (${{ needs.prepare.outputs.node_version }})
+        shell: bash
+        run: |
+          git -c advice.detachedHead=false clone \
+            --depth 1 \
+            --branch "${{ needs.prepare.outputs.node_version }}" \
+            https://github.com/nodejs/node.git node-src
+
+      - name: Apply version-specific build patches
+        shell: bash
+        run: |
+          python scripts/patch_node.py \
+            --node-dir node-src \
+            --version "${{ needs.prepare.outputs.node_version }}" \
+            --os "${{ matrix.os }}"
+
+      - name: Build libnode.so with DWARF debug info (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        env:
+          CC: "ccache gcc"
+          CXX: "ccache g++"
+          CCACHE_MAXSIZE: "2G"
+          CCACHE_COMPRESS: "1"
+          CFLAGS: "-g1 -gz=zlib"
+          CXXFLAGS: "-g1 -gz=zlib"
+        run: |
+          cd node-src
+          ./configure \
+            --shared \
+            --dest-cpu="${{ matrix.arch }}" \
+            --dest-os=linux \
+            --without-npm \
+            --without-corepack
+          make -j"$(nproc)"
+          ccache -s || true
+
+      - name: Build libnode.dll and libnode.pdb (Windows)
+        if: matrix.os == 'win'
+        shell: pwsh
+        run: |
+          $env:CL = "/WX-"
+          Push-Location node-src
+          cmd.exe /c ".\vcbuild.bat ${{ matrix.arch }} dll no-cctest nonpm nocorepack"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          Pop-Location
+
+      - name: Package SDK and separate debug symbols
+        shell: bash
+        run: |
+          python scripts/package_sdk.py \
+            --node-dir node-src \
+            --version "${{ needs.prepare.outputs.node_version }}" \
+            --triplet "${{ matrix.triplet }}" \
+            --out-dir dist
+
+      - name: Verify CMake consumer integration & smoke test (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          VER="${{ needs.prepare.outputs.node_version }}"
+          TRIPLET="${{ matrix.triplet }}"
+          EXT="${{ matrix.archive_ext }}"
+          cmake -S tests/smoke -B build-smoke \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DLIBNODE_SOURCE_DIR="${GITHUB_WORKSPACE}" \
+            -DLIBNODE_VERSION="${VER}" \
+            -DLIBNODE_DOWNLOAD_SYMBOLS=ON \
+            -DLIBNODE_VERIFY_SHA256=OFF \
+            -DLIBNODE_LOCAL_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}.${EXT}" \
+            -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}-symbols.${EXT}"
+          cmake --build build-smoke -j"$(nproc)"
+          if [ "${{ matrix.can_run_smoke }}" = "true" ]; then
+            ctest --test-dir build-smoke --output-on-failure
+          fi
+
+      - name: Verify CMake consumer integration & smoke test (Windows)
+        if: matrix.os == 'win'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.node_version }}"
+          $triplet = "${{ matrix.triplet }}"
+          $ext = "${{ matrix.archive_ext }}"
+          $ws = ($env:GITHUB_WORKSPACE -replace '\\', '/')
+          cmake -S tests/smoke -B build-smoke `
+            -A "${{ matrix.cmake_arch }}" `
+            -DLIBNODE_SOURCE_DIR="$ws" `
+            -DLIBNODE_VERSION="$ver" `
+            -DLIBNODE_DOWNLOAD_SYMBOLS=ON `
+            -DLIBNODE_VERIFY_SHA256=OFF `
+            -DLIBNODE_LOCAL_ARCHIVE="$ws/dist/libnode-$ver-$triplet.$ext" `
+            -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="$ws/dist/libnode-$ver-$triplet-symbols.$ext"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build-smoke --config RelWithDebInfo --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (-not (Test-Path "build-smoke/RelWithDebInfo/libnode.dll")) {
+            Write-Error "libnode.dll was not copied next to smoke executable!"
+            exit 1
+          }
+          if (-not (Test-Path "build-smoke/RelWithDebInfo/libnode.pdb")) {
+            Write-Error "libnode.pdb was not copied next to smoke executable!"
+            exit 1
+          }
+
+          if ("${{ matrix.can_run_smoke }}" -eq "true") {
+            ctest --test-dir build-smoke -C RelWithDebInfo --output-on-failure
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload built release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.triplet }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built triplet artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Merge existing release assets if updating partial triplets
+        run: |
+          TAG="${{ needs.prepare.outputs.node_version }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            mkdir -p existing-assets
+            gh release download "${TAG}" --dir existing-assets --pattern "libnode-*" || true
+            for f in existing-assets/libnode-*; do
+              [ -e "$f" ] || continue
+              base="$(basename "$f")"
+              if [ ! -f "release-assets/${base}" ]; then
+                cp -v "$f" "release-assets/${base}"
+              fi
+            done
+          fi
+
+      - name: Generate SHA256SUMS.txt and Release Notes
+        run: |
+          TAG="${{ needs.prepare.outputs.node_version }}"
+          REPO="${{ github.repository }}"
+
+          cd release-assets
+          sha256sum libnode-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+
+          cat <<EOF > RELEASE_NOTES.md
+          ## Prebuilt \`libnode\` ${TAG}
+
+          Upstream Node.js release: [nodejs/node ${TAG}](https://github.com/nodejs/node/releases/tag/${TAG})
+
+          ### Quick Start with CMake \`FetchContent\`
+
+          \`\`\`cmake
+          include(FetchContent)
+
+          # Optional: set to ON to also download .pdb / .debug symbol packages
+          set(LIBNODE_DOWNLOAD_SYMBOLS OFF)
+
+          FetchContent_Declare(
+            libnode
+            GIT_REPOSITORY https://github.com/${REPO}.git
+            GIT_TAG        ${TAG}
+          )
+          FetchContent_MakeAvailable(libnode)
+
+          add_executable(my_app main.cpp)
+          libnode_configure_target(my_app)
+          \`\`\`
+
+          ### SHA-256 Checksums
+
+          \`\`\`text
+          $(cat release-assets/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release (${{ needs.prepare.outputs.node_version }})
+        run: |
+          TAG="${{ needs.prepare.outputs.node_version }}"
+          PRERELEASE_FLAG=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --clobber
+            gh release edit "${TAG}" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "${TAG}" \
+              release-assets/* \
+              --target "${{ github.sha }}" \
+              --title "libnode ${TAG}" \
+              --notes-file RELEASE_NOTES.md \
+              ${PRERELEASE_FLAG}
+          fi
