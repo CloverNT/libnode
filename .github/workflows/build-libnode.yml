@@ -8,8 +8,27 @@ on:
         required: true
         default: "lts"
         type: string
+      stdlib:
+        description: "C++ standard library ABI to build"
+        required: true
+        default: "libcxx"
+        type: choice
+        options:
+          - libcxx
+          - system
+          - both
+      libcxx_abi_namespaces:
+        description: "libc++ ABI namespaces from CloverNT/libcxx-build (e.g. __qq,__Cr)"
+        required: false
+        default: "__qq,__Cr"
+        type: string
+      libcxx_version:
+        description: "CloverNT/libcxx-build release version (e.g. v22.1.8 or latest)"
+        required: false
+        default: "latest"
+        type: string
       triplets:
-        description: "Target triplets to build ('all' or comma-separated: win-x64,win-arm64,linux-x64,linux-arm64)"
+        description: "Target triplets ('all' or comma-separated: win-x64,win-arm64,linux-x64,linux-arm64)"
         required: false
         default: "all"
         type: string
@@ -31,6 +50,7 @@ jobs:
       node_version_bare: ${{ steps.resolve.outputs.node_version_bare }}
       node_major: ${{ steps.resolve.outputs.node_major }}
       vs2026_supported: ${{ steps.resolve.outputs.vs2026_supported }}
+      libcxx_version: ${{ steps.resolve.outputs.libcxx_version }}
       matrix: ${{ steps.resolve.outputs.matrix }}
     steps:
       - name: Checkout repository
@@ -41,15 +61,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Resolve Node.js version and build matrix
+      - name: Resolve Node.js / libc++ versions and build matrix
         id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 scripts/resolve_version.py \
             --version "${{ inputs.node_version }}" \
+            --stdlib "${{ inputs.stdlib }}" \
+            --abi-namespaces '${{ inputs.libcxx_abi_namespaces }}' \
+            --libcxx-version "${{ inputs.libcxx_version }}" \
             --triplets "${{ inputs.triplets }}"
 
   build:
-    name: Build (${{ matrix.triplet }})
+    name: Build (${{ matrix.triplet }} / ${{ matrix.variant }})
     needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
@@ -84,9 +109,23 @@ jobs:
             binutils \
             ccache \
             cmake \
+            curl \
+            gnupg \
+            lsb-release \
             ninja-build \
             pkg-config \
+            software-properties-common \
             xz-utils
+
+      - name: Install LLVM 22 toolchain (Linux libc++)
+        if: matrix.os == 'linux' && matrix.stdlib == 'libcxx'
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          clang-22 --version
+          clang++-22 --version
+          ld.lld-22 --version
 
       - name: Restore ccache (Linux)
         id: ccache-restore
@@ -94,10 +133,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-${{ github.run_id }}
+          key: ccache-${{ matrix.triplet }}-${{ matrix.variant }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-${{ github.run_id }}
           restore-keys: |
-            ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-
-            ccache-${{ matrix.triplet }}-node-v${{ needs.prepare.outputs.node_major }}-
+            ccache-${{ matrix.triplet }}-${{ matrix.variant }}-node-v${{ needs.prepare.outputs.node_major }}-${{ needs.prepare.outputs.node_version }}-
+            ccache-${{ matrix.triplet }}-${{ matrix.variant }}-node-v${{ needs.prepare.outputs.node_major }}-
 
       - name: Ensure Windows build tools & Rust target
         if: matrix.os == 'win'
@@ -116,33 +155,57 @@ jobs:
             rustup target add aarch64-pc-windows-msvc
           }
 
+      - name: Download prebuilt libc++ (${{ matrix.abi_namespace }})
+        if: matrix.stdlib == 'libcxx'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/fetch_libcxx.py \
+            --repo CloverNT/libcxx-build \
+            --version "${{ needs.prepare.outputs.libcxx_version }}" \
+            --os "${{ matrix.os }}" \
+            --arch "${{ matrix.arch }}" \
+            --abi-namespace "${{ matrix.abi_namespace }}" \
+            --dest-dir "${GITHUB_WORKSPACE}/libcxx-sdk"
+
       - name: Clone Node.js (${{ needs.prepare.outputs.node_version }})
         shell: bash
         run: |
-          git -c advice.detachedHead=false clone \
+          git -c advice.detachedHead=false -c core.longpaths=true clone \
             --depth 1 \
             --branch "${{ needs.prepare.outputs.node_version }}" \
             https://github.com/nodejs/node.git node-src
 
-      - name: Apply version-specific build patches
+      - name: Apply build patches & configure C++ standard library
         shell: bash
         run: |
+          EXTRA_ARGS=()
+          if [ "${{ matrix.stdlib }}" = "libcxx" ]; then
+            EXTRA_ARGS+=(--libcxx-root "${GITHUB_WORKSPACE}/libcxx-sdk")
+          fi
           python scripts/patch_node.py \
             --node-dir node-src \
             --version "${{ needs.prepare.outputs.node_version }}" \
-            --os "${{ matrix.os }}"
+            --os "${{ matrix.os }}" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Build libnode.so with DWARF debug info (Linux)
         if: matrix.os == 'linux'
         shell: bash
         env:
-          CC: "ccache gcc"
-          CXX: "ccache g++"
           CCACHE_MAXSIZE: "2G"
           CCACHE_COMPRESS: "1"
           CFLAGS: "-g1"
           CXXFLAGS: "-g1"
         run: |
+          if [ "${{ matrix.stdlib }}" = "libcxx" ]; then
+            export CC="ccache clang-22"
+            export CXX="ccache clang++-22"
+          else
+            export CC="ccache gcc"
+            export CXX="ccache g++"
+          fi
           cd node-src
           ./configure \
             --shared \
@@ -156,13 +219,18 @@ jobs:
         if: matrix.os == 'win'
         shell: pwsh
         run: |
-          if ([int]"${{ needs.prepare.outputs.node_major }}" -ge 24) {
+          $major = [int]"${{ needs.prepare.outputs.node_major }}"
+          $stdlib = "${{ matrix.stdlib }}"
+          $useClangCl = ($major -ge 24) -or ($stdlib -eq "libcxx")
+          if ($useClangCl) {
             $env:CL = "/WX- /w /clang:-Wno-error /clang:-Wno-incompatible-pointer-types"
           } else {
             $env:CL = "/WX- /w"
           }
+
+          $vcClangFlag = if ($major -lt 24 -and $stdlib -eq "libcxx") { "clang-cl" } else { "" }
           Push-Location node-src
-          cmd.exe /c ".\vcbuild.bat ${{ matrix.arch }} dll no-cctest nonpm"
+          cmd.exe /c ".\vcbuild.bat $vcClangFlag ${{ matrix.arch }} dll no-cctest nonpm"
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
@@ -175,6 +243,8 @@ jobs:
             --node-dir node-src \
             --version "${{ needs.prepare.outputs.node_version }}" \
             --triplet "${{ matrix.triplet }}" \
+            --stdlib "${{ matrix.stdlib }}" \
+            --abi-namespace "${{ matrix.abi_namespace }}" \
             --out-dir dist
 
       - name: Verify CMake consumer integration & smoke test (Linux)
@@ -183,15 +253,32 @@ jobs:
         run: |
           VER="${{ needs.prepare.outputs.node_version }}"
           TRIPLET="${{ matrix.triplet }}"
+          SUFFIX="${{ matrix.artifact_suffix }}"
           EXT="${{ matrix.archive_ext }}"
+
+          CMAKE_EXTRA=()
+          if [ "${{ matrix.stdlib }}" = "libcxx" ]; then
+            CMAKE_EXTRA+=(
+              -G Ninja
+              -DCMAKE_C_COMPILER=clang-22
+              -DCMAKE_CXX_COMPILER=clang++-22
+              -DSMOKE_USE_LIBCXX=ON
+              -DLIBCXX_ROOT="${GITHUB_WORKSPACE}/libcxx-sdk"
+            )
+          fi
+
           cmake -S tests/smoke -B build-smoke \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DLIBNODE_SOURCE_DIR="${GITHUB_WORKSPACE}" \
             -DLIBNODE_VERSION="${VER}" \
+            -DLIBNODE_STDLIB="${{ matrix.stdlib }}" \
+            -DLIBNODE_ABI_NAMESPACE="${{ matrix.abi_namespace }}" \
             -DLIBNODE_DOWNLOAD_SYMBOLS=ON \
             -DLIBNODE_VERIFY_SHA256=OFF \
-            -DLIBNODE_LOCAL_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}.${EXT}" \
-            -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}-symbols.${EXT}"
+            -DLIBNODE_LOCAL_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}${SUFFIX}.${EXT}" \
+            -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="${GITHUB_WORKSPACE}/dist/libnode-${VER}-${TRIPLET}${SUFFIX}-symbols.${EXT}" \
+            "${CMAKE_EXTRA[@]}"
+
           cmake --build build-smoke -j"$(nproc)"
           if [ "${{ matrix.can_run_smoke }}" = "true" ]; then
             ctest --test-dir build-smoke --output-on-failure
@@ -203,39 +290,74 @@ jobs:
         run: |
           $ver = "${{ needs.prepare.outputs.node_version }}"
           $triplet = "${{ matrix.triplet }}"
+          $suffix = "${{ matrix.artifact_suffix }}"
           $ext = "${{ matrix.archive_ext }}"
+          $stdlib = "${{ matrix.stdlib }}"
           $ws = ($env:GITHUB_WORKSPACE -replace '\\', '/')
-          cmake -S tests/smoke -B build-smoke `
-            -A "${{ matrix.cmake_arch }}" `
-            -DLIBNODE_SOURCE_DIR="$ws" `
-            -DLIBNODE_VERSION="$ver" `
-            -DLIBNODE_DOWNLOAD_SYMBOLS=ON `
-            -DLIBNODE_VERIFY_SHA256=OFF `
-            -DLIBNODE_LOCAL_ARCHIVE="$ws/dist/libnode-$ver-$triplet.$ext" `
-            -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="$ws/dist/libnode-$ver-$triplet-symbols.$ext"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          cmake --build build-smoke --config RelWithDebInfo --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($stdlib -eq "libcxx") {
+            $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            $vsPath = (& $vsWhere -latest -products * -property installationPath).Trim()
+            $vcvars = "$vsPath\VC\Auxiliary\Build\vcvarsall.bat"
+            $clangCl = ($vsPath -replace '\\', '/') + "/VC/Tools/Llvm/x64/bin/clang-cl.exe"
+            $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
+            $tgtArch = "${{ matrix.arch }}"
+            $vcArg = if ($hostArch -eq $tgtArch -or ($hostArch -eq "amd64" -and $tgtArch -eq "x64")) { $hostArch } else { "${hostArch}_${tgtArch}" }
 
-          if (-not (Test-Path "build-smoke/RelWithDebInfo/libnode.dll")) {
-            Write-Error "libnode.dll was not copied next to smoke executable!"
+            $cmdLine = "`"$vcvars`" $vcArg && cmake -G Ninja -S tests/smoke -B build-smoke " +
+              "-DCMAKE_BUILD_TYPE=RelWithDebInfo " +
+              "-DCMAKE_C_COMPILER=`"$clangCl`" -DCMAKE_CXX_COMPILER=`"$clangCl`" " +
+              "-DSMOKE_USE_LIBCXX=ON -DLIBCXX_ROOT=`"$ws/libcxx-sdk`" " +
+              "-DLIBNODE_SOURCE_DIR=`"$ws`" -DLIBNODE_VERSION=`"$ver`" " +
+              "-DLIBNODE_STDLIB=libcxx -DLIBNODE_ABI_NAMESPACE=`"${{ matrix.abi_namespace }}`" " +
+              "-DLIBNODE_DOWNLOAD_SYMBOLS=ON -DLIBNODE_VERIFY_SHA256=OFF " +
+              "-DLIBNODE_LOCAL_ARCHIVE=`"$ws/dist/libnode-$ver-$triplet$suffix.$ext`" " +
+              "-DLIBNODE_LOCAL_SYMBOLS_ARCHIVE=`"$ws/dist/libnode-$ver-$triplet$suffix-symbols.$ext`" " +
+              "&& cmake --build build-smoke --parallel"
+            cmd.exe /c $cmdLine
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $outDir = "build-smoke"
+          } else {
+            cmake -S tests/smoke -B build-smoke `
+              -A "${{ matrix.cmake_arch }}" `
+              -DLIBNODE_SOURCE_DIR="$ws" `
+              -DLIBNODE_VERSION="$ver" `
+              -DLIBNODE_STDLIB="system" `
+              -DLIBNODE_DOWNLOAD_SYMBOLS=ON `
+              -DLIBNODE_VERIFY_SHA256=OFF `
+              -DLIBNODE_LOCAL_ARCHIVE="$ws/dist/libnode-$ver-$triplet$suffix.$ext" `
+              -DLIBNODE_LOCAL_SYMBOLS_ARCHIVE="$ws/dist/libnode-$ver-$triplet$suffix-symbols.$ext"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            cmake --build build-smoke --config RelWithDebInfo --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $outDir = "build-smoke/RelWithDebInfo"
+          }
+
+          if (-not (Test-Path "$outDir/libnode.dll")) {
+            Write-Error "libnode.dll was not copied next to smoke executable in $outDir!"
             exit 1
           }
-          if (-not (Test-Path "build-smoke/RelWithDebInfo/libnode.pdb")) {
-            Write-Error "libnode.pdb was not copied next to smoke executable!"
+          if (-not (Test-Path "$outDir/libnode.pdb")) {
+            Write-Error "libnode.pdb was not copied next to smoke executable in $outDir!"
             exit 1
           }
 
           if ("${{ matrix.can_run_smoke }}" -eq "true") {
-            ctest --test-dir build-smoke -C RelWithDebInfo --output-on-failure
+            if ($stdlib -eq "libcxx") {
+              ctest --test-dir build-smoke --output-on-failure
+            } else {
+              ctest --test-dir build-smoke -C RelWithDebInfo --output-on-failure
+            }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
       - name: Upload built release archives
         uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.triplet }}
+          name: dist-${{ matrix.triplet }}-${{ matrix.variant }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7
@@ -266,7 +388,7 @@ jobs:
           merge-multiple: true
           path: release-assets
 
-      - name: Merge existing release assets if updating partial triplets
+      - name: Merge existing release assets if updating partial triplets or variants
         run: |
           TAG="${{ needs.prepare.outputs.node_version }}"
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -285,23 +407,32 @@ jobs:
         run: |
           TAG="${{ needs.prepare.outputs.node_version }}"
           REPO="${{ github.repository }}"
+          LIBCXX_TAG="${{ needs.prepare.outputs.libcxx_version }}"
 
           cd release-assets
           sha256sum libnode-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
           cd ..
 
+          LIBCXX_NOTE=""
+          if [ -n "${LIBCXX_TAG}" ]; then
+            LIBCXX_NOTE="- Built \`libcxx\` variants against [CloverNT/libcxx-build ${LIBCXX_TAG}](https://github.com/CloverNT/libcxx-build/releases/tag/${LIBCXX_TAG})"
+          fi
+
           cat <<EOF > RELEASE_NOTES.md
           ## Prebuilt \`libnode\` ${TAG}
 
-          Upstream Node.js release: [nodejs/node ${TAG}](https://github.com/nodejs/node/releases/tag/${TAG})
+          - Upstream Node.js release: [nodejs/node ${TAG}](https://github.com/nodejs/node/releases/tag/${TAG})
+          ${LIBCXX_NOTE}
 
-          ### Quick Start with CMake \`FetchContent\`
+          ### Quick Start with CMake \`FetchContent\` (\`libc++\` ABI)
 
           \`\`\`cmake
           include(FetchContent)
 
-          # Optional: set to ON to also download .pdb / .debug symbol packages
+          # Configure your project's libc++ via CloverNT/libcxx-build (use-libcxx.cmake),
+          # or explicitly specify the matching ABI namespace for libnode:
+          set(LIBNODE_ABI_NAMESPACE "__qq")   # e.g. "__qq" or "__Cr" (auto-detected if LIBCXX_ABI_NAMESPACE / LIBCXX_ROOT is set)
           set(LIBNODE_DOWNLOAD_SYMBOLS OFF)
 
           FetchContent_Declare(
@@ -312,6 +443,7 @@ jobs:
           FetchContent_MakeAvailable(libnode)
 
           add_executable(my_app main.cpp)
+          target_use_libcxx(my_app)
           libnode_configure_target(my_app)
           \`\`\`
 

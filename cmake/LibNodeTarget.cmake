@@ -13,6 +13,8 @@ function(libnode_create_imported_target sdk_root triplet)
     "NODE_HAVE_I18N_SUPPORT=1"
     "HAVE_OPENSSL=1"
   )
+  set(LIBNODE_PACKAGE_STDLIB "system")
+  set(LIBNODE_PACKAGE_ABI_NAMESPACE "")
   set(LIBNODE_SONAME "")
   set(LIBNODE_MODULE_VERSION "")
 
@@ -43,6 +45,23 @@ function(libnode_create_imported_target sdk_root triplet)
     ${LIBNODE_FEATURE_DEFINES}
   )
 
+  if("${LIBNODE_PACKAGE_STDLIB}" STREQUAL "libcxx")
+    target_compile_definitions(libnode::libnode INTERFACE
+      _LIBNODE_EXPECTED_LIBCXX=1
+      _LIBNODE_EXPECTED_ABI_NS=${LIBNODE_PACKAGE_ABI_NAMESPACE}
+    )
+  else()
+    target_compile_definitions(libnode::libnode INTERFACE
+      _LIBNODE_EXPECTED_SYSTEM_STL=1
+    )
+  endif()
+
+  if(LIBNODE_SKIP_ABI_CHECK)
+    target_compile_definitions(libnode::libnode INTERFACE LIBNODE_SKIP_ABI_CHECK)
+  endif()
+
+  set(_crt_header "${_LIBNODE_CMAKE_DIR}/libnode-crt-check.h")
+
   if(triplet MATCHES "^win-")
     set(_dll_path "${sdk_root}/bin/libnode.dll")
     set(_lib_path "${sdk_root}/lib/libnode.lib")
@@ -66,18 +85,19 @@ function(libnode_create_imported_target sdk_root triplet)
       target_compile_definitions(libnode::libnode INTERFACE LIBNODE_ALLOW_CRT_MISMATCH)
     endif()
 
-    # MSVC & clang-cl require /Zc:__cplusplus for V8 C++20 headers and CRT mismatch protection
-    set(_crt_header "${_LIBNODE_CMAKE_DIR}/libnode-crt-check.h")
-    file(TO_NATIVE_PATH "${_crt_header}" _crt_header_native)
     if(MSVC)
       target_compile_options(libnode::libnode INTERFACE
         $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
       )
-      if(NOT LIBNODE_ALLOW_CRT_MISMATCH)
+      if(NOT LIBNODE_ALLOW_CRT_MISMATCH OR NOT LIBNODE_SKIP_ABI_CHECK)
         target_compile_options(libnode::libnode INTERFACE
           "$<$<COMPILE_LANGUAGE:CXX>:/FI${_crt_header}>"
         )
       endif()
+    elseif(NOT LIBNODE_SKIP_ABI_CHECK)
+      target_compile_options(libnode::libnode INTERFACE
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${_crt_header}\">"
+      )
     endif()
 
     set(LIBNODE_RUNTIME_LIBRARY "${_dll_path}" CACHE INTERNAL "Path to libnode runtime shared library")
@@ -117,10 +137,16 @@ function(libnode_create_imported_target sdk_root triplet)
       ${CMAKE_DL_LIBS}
     )
 
-    target_compile_definitions(libnode::libnode INTERFACE
-      _GLIBCXX_USE_CXX11_ABI=1
-      _FILE_OFFSET_BITS=64
-    )
+    target_compile_definitions(libnode::libnode INTERFACE _FILE_OFFSET_BITS=64)
+    if(NOT "${LIBNODE_PACKAGE_STDLIB}" STREQUAL "libcxx")
+      target_compile_definitions(libnode::libnode INTERFACE _GLIBCXX_USE_CXX11_ABI=1)
+    endif()
+
+    if(NOT LIBNODE_SKIP_ABI_CHECK)
+      target_compile_options(libnode::libnode INTERFACE
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${_crt_header}\">"
+      )
+    endif()
 
     set(LIBNODE_RUNTIME_LIBRARY "${_so_path}" CACHE INTERNAL "Path to libnode runtime shared library")
     if(EXISTS "${_debug_path}")

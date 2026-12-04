@@ -1,3 +1,5 @@
+# Resolve libnode version & ABI variant, download prebuilt SDK (and optional symbols), verify SHA-256, and extract.
+
 include_guard(GLOBAL)
 
 function(_libnode_detect_fetchcontent_git_tag out_tag)
@@ -72,6 +74,74 @@ function(libnode_resolve_version out_version)
   endif()
 
   set(${out_version} "${_ver}" PARENT_SCOPE)
+endfunction()
+
+function(_libnode_detect_project_libcxx_namespace out_ns)
+  set(_ns "")
+
+  if(DEFINED LIBNODE_ABI_NAMESPACE AND NOT "${LIBNODE_ABI_NAMESPACE}" STREQUAL "")
+    set(_ns "${LIBNODE_ABI_NAMESPACE}")
+  elseif(DEFINED LIBCXX_ABI_NAMESPACE AND NOT "${LIBCXX_ABI_NAMESPACE}" STREQUAL "")
+    set(_ns "${LIBCXX_ABI_NAMESPACE}")
+  elseif(DEFINED LIBCXX_ROOT AND EXISTS "${LIBCXX_ROOT}/include/c++/v1/__config_site")
+    file(STRINGS "${LIBCXX_ROOT}/include/c++/v1/__config_site" _cfg_lines
+      REGEX "^[ \t]*#[ \t]*define[ \t]+_LIBCPP_ABI_NAMESPACE[ \t]+")
+    foreach(_line IN LISTS _cfg_lines)
+      if(_line MATCHES "#[ \t]*define[ \t]+_LIBCPP_ABI_NAMESPACE[ \t]+(__[A-Za-z0-9_]+)")
+        set(_ns "${CMAKE_MATCH_1}")
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  string(STRIP "${_ns}" _ns)
+  set(${out_ns} "${_ns}" PARENT_SCOPE)
+endfunction()
+
+function(libnode_resolve_variant out_stdlib out_abi_ns out_suffix)
+  set(_mode "${LIBNODE_STDLIB}")
+  string(STRIP "${_mode}" _mode)
+  string(TOLOWER "${_mode}" _mode)
+  if("${_mode}" STREQUAL "")
+    set(_mode "auto")
+  endif()
+
+  set(_allowed_modes "auto;libcxx;system")
+  if(NOT "${_mode}" IN_LIST _allowed_modes)
+    message(FATAL_ERROR
+      "[libnode] Unsupported LIBNODE_STDLIB='${LIBNODE_STDLIB}'. Allowed values: auto, libcxx, system.")
+  endif()
+
+  _libnode_detect_project_libcxx_namespace(_detected_ns)
+
+  if("${_mode}" STREQUAL "system")
+    set(_resolved_stdlib "system")
+    set(_resolved_ns "")
+    set(_suffix "")
+  elseif("${_mode}" STREQUAL "libcxx")
+    if("${_detected_ns}" STREQUAL "")
+      message(FATAL_ERROR
+        "[libnode] LIBNODE_STDLIB='libcxx' requires an inline ABI namespace (e.g. '__qq' or '__Cr').\n"
+        "Set -DLIBNODE_ABI_NAMESPACE=__qq (or configure LIBCXX_ABI_NAMESPACE / LIBCXX_ROOT via use-libcxx.cmake before FetchContent_MakeAvailable(libnode)).")
+    endif()
+    set(_resolved_stdlib "libcxx")
+    set(_resolved_ns "${_detected_ns}")
+    set(_suffix "-libcxx-${_detected_ns}")
+  else()
+    if(NOT "${_detected_ns}" STREQUAL "")
+      set(_resolved_stdlib "libcxx")
+      set(_resolved_ns "${_detected_ns}")
+      set(_suffix "-libcxx-${_detected_ns}")
+    else()
+      set(_resolved_stdlib "system")
+      set(_resolved_ns "")
+      set(_suffix "")
+    endif()
+  endif()
+
+  set(${out_stdlib} "${_resolved_stdlib}" PARENT_SCOPE)
+  set(${out_abi_ns} "${_resolved_ns}" PARENT_SCOPE)
+  set(${out_suffix} "${_suffix}" PARENT_SCOPE)
 endfunction()
 
 function(_libnode_lookup_sha256 sums_file target_filename out_hash)
@@ -157,15 +227,15 @@ function(_libnode_extract_with_stamp archive_file dest_dir stamp_file)
   file(WRITE "${stamp_file}" "${_archive_hash}\n")
 endfunction()
 
-function(libnode_fetch_artifacts version triplet out_extracted_dir)
+function(libnode_fetch_artifacts version triplet stdlib_mode abi_ns variant_suffix out_extracted_dir)
   if(triplet MATCHES "^win-")
     set(_ext "zip")
   else()
     set(_ext "tar.gz")
   endif()
 
-  set(_sdk_filename "libnode-${version}-${triplet}.${_ext}")
-  set(_sym_filename "libnode-${version}-${triplet}-symbols.${_ext}")
+  set(_sdk_filename "libnode-${version}-${triplet}${variant_suffix}.${_ext}")
+  set(_sym_filename "libnode-${version}-${triplet}${variant_suffix}-symbols.${_ext}")
 
   if(DEFINED LIBNODE_CACHE_DIR AND NOT "${LIBNODE_CACHE_DIR}" STREQUAL "")
     set(_cache_base "${LIBNODE_CACHE_DIR}")
@@ -177,7 +247,7 @@ function(libnode_fetch_artifacts version triplet out_extracted_dir)
     set(_cache_base "${CMAKE_BINARY_DIR}/_deps/libnode-prebuilt")
   endif()
 
-  set(_pkg_root "${_cache_base}/${version}/${triplet}")
+  set(_pkg_root "${_cache_base}/${version}/${triplet}${variant_suffix}")
   set(_dl_dir "${_cache_base}/downloads/${version}")
   set(_extract_dir "${_pkg_root}/root")
   file(MAKE_DIRECTORY "${_dl_dir}")
@@ -224,6 +294,7 @@ function(libnode_fetch_artifacts version triplet out_extracted_dir)
     endif()
   endif()
 
+  # 1. SDK Archive
   if(DEFINED LIBNODE_LOCAL_ARCHIVE AND NOT "${LIBNODE_LOCAL_ARCHIVE}" STREQUAL "")
     if(NOT EXISTS "${LIBNODE_LOCAL_ARCHIVE}")
       message(FATAL_ERROR "[libnode] LIBNODE_LOCAL_ARCHIVE does not exist: ${LIBNODE_LOCAL_ARCHIVE}")
@@ -245,6 +316,7 @@ function(libnode_fetch_artifacts version triplet out_extracted_dir)
     _libnode_extract_with_stamp("${_sdk_archive}" "${_extract_dir}" "${_extract_dir}/.sdk.stamp")
   endif()
 
+  # 2. Optional Symbols Archive
   if(LIBNODE_DOWNLOAD_SYMBOLS)
     if(DEFINED LIBNODE_LOCAL_SYMBOLS_ARCHIVE AND NOT "${LIBNODE_LOCAL_SYMBOLS_ARCHIVE}" STREQUAL "")
       if(NOT EXISTS "${LIBNODE_LOCAL_SYMBOLS_ARCHIVE}")

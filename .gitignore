@@ -1,6 +1,7 @@
 # Build directories
 build/
 build-*/
+_local_build/
 out/
 dist/
 release-assets/

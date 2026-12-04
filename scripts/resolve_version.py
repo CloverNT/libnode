@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""Resolve and validate Node.js / libc++ versions and generate the GitHub Actions build matrix."""
 
 from __future__ import annotations
 
@@ -19,16 +20,27 @@ NODE_GIT_REPO = "https://github.com/nodejs/node.git"
 ALL_TRIPLETS = ("win-x64", "win-arm64", "linux-x64", "linux-arm64")
 EXACT_SEMVER_RE = re.compile(r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?P<pre>-[0-9A-Za-z.-]+)?$")
 PARTIAL_VER_RE = re.compile(r"^v?(?P<major>\d+)(?:\.(?P<minor>\d+|x))?(?:\.x)?$", re.IGNORECASE)
+ABI_NS_RE = re.compile(r"^__[A-Za-z0-9_]+$")
 
 
-def fetch_json(url: str) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "libnode-ci/1.0"})
+def http_headers(accept_github: bool = False) -> dict[str, str]:
+    headers = {"User-Agent": "libnode-ci/1.0"}
+    if accept_github:
+        headers["Accept"] = "application/vnd.github+json"
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def fetch_json(url: str, github_api: bool = False) -> Any:
+    req = urllib.request.Request(url, headers=http_headers(accept_github=github_api))
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def fetch_text_optional(url: str) -> str | None:
-    req = urllib.request.Request(url, headers={"User-Agent": "libnode-ci/1.0"})
+    req = urllib.request.Request(url, headers=http_headers())
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.read().decode("utf-8", errors="replace")
@@ -88,8 +100,18 @@ def resolve_node_version(raw_input: str) -> tuple[str, int]:
         raise ValueError(f"No official Node.js release found matching '{cleaned}'.")
 
     raise ValueError(
-        f"Invalid node_version '{cleaned}'. Expected e.g. 'v22.14.0', '22.14.0', '22.x', 'lts', or 'latest'."
+        f"Invalid node_version '{cleaned}'. Expected e.g. 'v26.13.1', '26.13.1', '24.x', 'lts', or 'latest'."
     )
+
+
+def resolve_libcxx_version(repo: str, raw_version: str) -> str:
+    cleaned = raw_version.strip()
+    if not cleaned or cleaned.lower() == "latest":
+        data = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", github_api=True)
+        return data["tag_name"]
+    tag = cleaned if cleaned.startswith("v") else f"v{cleaned}"
+    data = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{tag}", github_api=True)
+    return data["tag_name"]
 
 
 def detect_vs2026_support(tag: str) -> bool:
@@ -116,12 +138,44 @@ def parse_triplets(raw_triplets: str) -> list[str]:
     return ordered
 
 
-def build_matrix(tag: str, major: int, triplets: list[str], vs2026_supported: bool) -> list[dict[str, Any]]:
+def parse_abi_namespaces(raw_ns: str) -> list[str]:
+    cleaned = raw_ns.strip()
+    if not cleaned:
+        return ["__qq", "__Cr"]
+
+    if cleaned.startswith("["):
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+            raise ValueError(f"Invalid JSON array for abi_namespaces: {raw_ns}")
+        items = [x.strip() for x in parsed if x.strip()]
+    else:
+        items = [p.strip() for p in re.split(r"[,\s]+", cleaned) if p.strip()]
+
+    if not items:
+        raise ValueError("At least one ABI namespace is required when stdlib includes 'libcxx'.")
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for ns in items:
+        if not ABI_NS_RE.match(ns):
+            raise ValueError(f"Invalid libc++ ABI namespace '{ns}': must start with '__' (e.g. '__qq', '__Cr').")
+        if ns not in seen:
+            seen.add(ns)
+            ordered.append(ns)
+    return ordered
+
+
+def build_matrix(
+    triplets: list[str],
+    stdlib_mode: str,
+    abi_namespaces: list[str],
+    vs2026_supported: bool,
+) -> list[dict[str, Any]]:
     win_x64_runner = "windows-2025" if vs2026_supported else "windows-2022"
     win_arm64_runner = "windows-11-arm" if vs2026_supported else "windows-2022"
     win_arm64_native = vs2026_supported
 
-    specs: dict[str, dict[str, Any]] = {
+    base_specs: dict[str, dict[str, Any]] = {
         "win-x64": {
             "triplet": "win-x64",
             "os": "win",
@@ -159,13 +213,54 @@ def build_matrix(tag: str, major: int, triplets: list[str], vs2026_supported: bo
             "can_run_smoke": True,
         },
     }
-    return [specs[t] for t in triplets]
+
+    variants: list[dict[str, str]] = []
+    if stdlib_mode in ("libcxx", "both"):
+        for ns in abi_namespaces:
+            variants.append(
+                {
+                    "variant": f"libcxx-{ns}",
+                    "stdlib": "libcxx",
+                    "abi_namespace": ns,
+                    "artifact_suffix": f"-libcxx-{ns}",
+                }
+            )
+    if stdlib_mode in ("system", "both"):
+        variants.append(
+            {
+                "variant": "system",
+                "stdlib": "system",
+                "abi_namespace": "",
+                "artifact_suffix": "",
+            }
+        )
+
+    matrix: list[dict[str, Any]] = []
+    for variant in variants:
+        for t in triplets:
+            entry = dict(base_specs[t])
+            entry.update(variant)
+            matrix.append(entry)
+    return matrix
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Node.js version (e.g., 22.14.0, v24.13.0, lts, latest)")
+    parser.add_argument("--version", required=True, help="Node.js version (e.g., v26.13.1, lts, latest)")
     parser.add_argument("--triplets", default="all", help="Comma-separated triplets or 'all'")
+    parser.add_argument(
+        "--stdlib",
+        default="libcxx",
+        choices=("libcxx", "system", "both"),
+        help="C++ standard library mode to build",
+    )
+    parser.add_argument(
+        "--abi-namespaces",
+        default="__qq,__Cr",
+        help="Comma-separated or JSON array of libc++ ABI namespaces (used when --stdlib is libcxx or both)",
+    )
+    parser.add_argument("--libcxx-repo", default="CloverNT/libcxx-build", help="GitHub repo for prebuilt libc++")
+    parser.add_argument("--libcxx-version", default="latest", help="libcxx-build release tag or 'latest'")
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT", ""), help="Path to GITHUB_OUTPUT")
     args = parser.parse_args()
 
@@ -175,7 +270,19 @@ def main() -> int:
 
     triplets = parse_triplets(args.triplets)
     vs2026_supported = detect_vs2026_support(tag)
-    matrix_include = build_matrix(tag, major, triplets, vs2026_supported)
+
+    abi_namespaces: list[str] = []
+    libcxx_tag = ""
+    if args.stdlib in ("libcxx", "both"):
+        abi_namespaces = parse_abi_namespaces(args.abi_namespaces)
+        libcxx_tag = resolve_libcxx_version(args.libcxx_repo, args.libcxx_version)
+
+    matrix_include = build_matrix(
+        triplets=triplets,
+        stdlib_mode=args.stdlib,
+        abi_namespaces=abi_namespaces,
+        vs2026_supported=vs2026_supported,
+    )
 
     bare_version = tag.lstrip("v")
     result = {
@@ -183,6 +290,7 @@ def main() -> int:
         "node_version_bare": bare_version,
         "node_major": major,
         "vs2026_supported": vs2026_supported,
+        "libcxx_version": libcxx_tag,
         "matrix": {"include": matrix_include},
     }
 
@@ -194,6 +302,7 @@ def main() -> int:
             f.write(f"node_version_bare={bare_version}\n")
             f.write(f"node_major={major}\n")
             f.write(f"vs2026_supported={'true' if vs2026_supported else 'false'}\n")
+            f.write(f"libcxx_version={libcxx_tag}\n")
             f.write(f"matrix={json.dumps({'include': matrix_include}, separators=(',', ':'))}\n")
 
     return 0
