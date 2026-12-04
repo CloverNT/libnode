@@ -32,6 +32,11 @@ on:
         required: false
         default: "all"
         type: string
+      merge_run_id:
+        description: "Optional previous Actions Run ID to merge already-built dist-* artifacts from"
+        required: false
+        default: ""
+        type: string
       prerelease:
         description: "Mark GitHub Release as pre-release"
         required: false
@@ -299,14 +304,17 @@ jobs:
             $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             $vsPath = (& $vsWhere -latest -products * -property installationPath).Trim()
             $vcvars = "$vsPath\VC\Auxiliary\Build\vcvarsall.bat"
-            $clangCl = ($vsPath -replace '\\', '/') + "/VC/Tools/Llvm/x64/bin/clang-cl.exe"
             $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "amd64" }
             $tgtArch = "${{ matrix.arch }}"
+            $llvmSubdir = if ($hostArch -eq "arm64" -and (Test-Path "$vsPath\VC\Tools\Llvm\ARM64\bin\clang-cl.exe")) { "ARM64" } else { "x64" }
+            $clangCl = ($vsPath -replace '\\', '/') + "/VC/Tools/Llvm/$llvmSubdir/bin/clang-cl.exe"
+            $targetTriple = if ($tgtArch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
             $vcArg = if ($hostArch -eq $tgtArch -or ($hostArch -eq "amd64" -and $tgtArch -eq "x64")) { $hostArch } else { "${hostArch}_${tgtArch}" }
 
             $cmdLine = "`"$vcvars`" $vcArg && cmake -G Ninja -S tests/smoke -B build-smoke " +
               "-DCMAKE_BUILD_TYPE=RelWithDebInfo " +
               "-DCMAKE_C_COMPILER=`"$clangCl`" -DCMAKE_CXX_COMPILER=`"$clangCl`" " +
+              "-DCMAKE_C_COMPILER_TARGET=$targetTriple -DCMAKE_CXX_COMPILER_TARGET=$targetTriple " +
               "-DSMOKE_USE_LIBCXX=ON -DLIBCXX_ROOT=`"$ws/libcxx-sdk`" " +
               "-DLIBNODE_SOURCE_DIR=`"$ws`" -DLIBNODE_VERSION=`"$ver`" " +
               "-DLIBNODE_STDLIB=libcxx -DLIBNODE_ABI_NAMESPACE=`"${{ matrix.abi_namespace }}`" " +
@@ -375,6 +383,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -387,6 +396,18 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: release-assets
+
+      - name: Merge artifacts from previous workflow run if specified
+        if: inputs.merge_run_id != ''
+        run: |
+          mkdir -p prev-run-assets
+          gh run download "${{ inputs.merge_run_id }}" --dir prev-run-assets --pattern "dist-*"
+          find prev-run-assets -type f -name "libnode-*" | while read -r f; do
+            base="$(basename "$f")"
+            if [ ! -f "release-assets/${base}" ]; then
+              cp -v "$f" "release-assets/${base}"
+            fi
+          done
 
       - name: Merge existing release assets if updating partial triplets or variants
         run: |
