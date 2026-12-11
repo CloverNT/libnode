@@ -112,6 +112,19 @@ function(libnode_resolve_variant out_stdlib out_abi_ns out_suffix)
       "[libnode] Unsupported LIBNODE_STDLIB='${LIBNODE_STDLIB}'. Allowed values: auto, libcxx, system.")
   endif()
 
+  # macOS publishes only the system-libc++ variant: the system C++ runtime there already IS
+  # libc++, so there is no separately-namespaced (__Cr/__qq) darwin prebuild. Force system even
+  # when the project set LIBCXX_ABI_NAMESPACE for its own (non-Apple) builds.
+  if(APPLE)
+    if("${_mode}" STREQUAL "libcxx")
+      message(WARNING "[libnode] macOS has only the system-libc++ variant; ignoring LIBNODE_STDLIB=libcxx.")
+    endif()
+    set(${out_stdlib} "system" PARENT_SCOPE)
+    set(${out_abi_ns} "" PARENT_SCOPE)
+    set(${out_suffix} "" PARENT_SCOPE)
+    return()
+  endif()
+
   _libnode_detect_project_libcxx_namespace(_detected_ns)
 
   if("${_mode}" STREQUAL "system")
