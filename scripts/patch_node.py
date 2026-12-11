@@ -265,7 +265,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node-dir", required=True, type=Path, help="Path to Node.js source checkout")
     parser.add_argument("--version", required=True, help="Normalized Node.js version tag (e.g. v26.13.1)")
-    parser.add_argument("--os", required=True, choices=("win", "linux"), help="Target OS")
+    parser.add_argument("--os", required=True, choices=("win", "linux", "macos"), help="Target OS")
     parser.add_argument("--libcxx-root", type=Path, default=None, help="Extracted CloverNT/libcxx-build directory")
     parser.add_argument("--lld-name", default="lld-22", help="lld binary name for -fuse-ld on Linux")
     args = parser.parse_args()

@@ -17,7 +17,7 @@ NODE_DIST_INDEX_URL = "https://nodejs.org/dist/index.json"
 NODE_RAW_VCBUILD_URL = "https://raw.githubusercontent.com/nodejs/node/{tag}/vcbuild.bat"
 NODE_GIT_REPO = "https://github.com/nodejs/node.git"
 
-ALL_TRIPLETS = ("win-x64", "win-arm64", "linux-x64", "linux-arm64")
+ALL_TRIPLETS = ("win-x64", "win-arm64", "linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64")
 EXACT_SEMVER_RE = re.compile(r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?P<pre>-[0-9A-Za-z.-]+)?$")
 PARTIAL_VER_RE = re.compile(r"^v?(?P<major>\d+)(?:\.(?P<minor>\d+|x))?(?:\.x)?$", re.IGNORECASE)
 ABI_NS_RE = re.compile(r"^__[A-Za-z0-9_]+$")
@@ -212,6 +212,24 @@ def build_matrix(
             "cmake_arch": "",
             "can_run_smoke": True,
         },
+        "darwin-x64": {
+            "triplet": "darwin-x64",
+            "os": "macos",
+            "arch": "x64",
+            "runner": "macos-13",
+            "archive_ext": "tar.gz",
+            "cmake_arch": "",
+            "can_run_smoke": True,
+        },
+        "darwin-arm64": {
+            "triplet": "darwin-arm64",
+            "os": "macos",
+            "arch": "arm64",
+            "runner": "macos-14",
+            "archive_ext": "tar.gz",
+            "cmake_arch": "",
+            "can_run_smoke": True,
+        },
     }
 
     variants: list[dict[str, str]] = []
@@ -238,6 +256,10 @@ def build_matrix(
     matrix: list[dict[str, Any]] = []
     for variant in variants:
         for t in triplets:
+            # macOS ships only the system-libc++ variant: the system C++ runtime there already
+            # IS libc++, and no __Cr prebuilt libc++ is produced for Darwin.
+            if t.startswith("darwin-") and variant["stdlib"] != "system":
+                continue
             entry = dict(base_specs[t])
             entry.update(variant)
             matrix.append(entry)

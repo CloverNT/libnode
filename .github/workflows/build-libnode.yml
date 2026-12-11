@@ -220,6 +220,20 @@ jobs:
           make -j"$(nproc)"
           ccache -s || true
 
+      - name: Build libnode.dylib (macOS)
+        if: matrix.os == 'macos'
+        shell: bash
+        env:
+          CXXFLAGS: "-g1"
+        run: |
+          cd node-src
+          ./configure \
+            --shared \
+            --dest-cpu="${{ matrix.arch }}" \
+            --dest-os=mac \
+            --without-npm
+          make -j"$(sysctl -n hw.ncpu)"
+
       - name: Build libnode.dll and libnode.pdb (Windows)
         if: matrix.os == 'win'
         shell: pwsh

@@ -56,6 +56,49 @@ def find_linux_shared_object(node_dir: Path) -> Path:
     )
 
 
+def find_macos_dylib(node_dir: Path) -> Path:
+    search_dirs = [
+        node_dir / "out" / "Release",
+        node_dir / "out" / "Release" / "lib",
+        node_dir / "out" / "Release" / "lib.target",
+    ]
+    # Prefer a versioned libnode.<abi>.dylib, else plain libnode.dylib.
+    ver_pattern = re.compile(r"^libnode\.\d+\.dylib$")
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir()):
+            if ver_pattern.match(entry.name) and entry.is_file() and not entry.is_symlink():
+                return entry
+    for d in search_dirs:
+        candidate = d / "libnode.dylib"
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    raise FileNotFoundError(
+        f"Could not locate built libnode*.dylib in {[str(p) for p in search_dirs]}"
+    )
+
+
+def stage_macos_dylib(src_dylib: Path, sdk_lib_dir: Path) -> str:
+    """Copy the dylib into the SDK and normalize its install_name to @rpath so the package is
+    relocatable (the CMake consumer adds an @loader_path rpath). Returns the dylib file name."""
+    sdk_lib_dir.mkdir(parents=True, exist_ok=True)
+    dylib_name = src_dylib.name
+    staged = sdk_lib_dir / dylib_name
+    shutil.copy2(src_dylib, staged)
+    os.chmod(staged, 0o755)
+    install_name_tool = shutil.which("install_name_tool")
+    if install_name_tool:
+        subprocess.run([install_name_tool, "-id", f"@rpath/{dylib_name}", str(staged)], check=True)
+    # Provide a stable libnode.dylib alias alongside the versioned name.
+    if dylib_name != "libnode.dylib":
+        alias = sdk_lib_dir / "libnode.dylib"
+        if alias.exists() or alias.is_symlink():
+            alias.unlink()
+        os.symlink(dylib_name, alias)
+    return dylib_name
+
+
 def split_linux_debug_symbols(src_so: Path, sdk_lib_dir: Path, sym_lib_dir: Path) -> str:
     sdk_lib_dir.mkdir(parents=True, exist_ok=True)
     sym_lib_dir.mkdir(parents=True, exist_ok=True)
@@ -284,7 +327,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--node-dir", required=True, type=Path, help="Built Node.js source root")
     parser.add_argument("--version", required=True, help="Normalized version tag (e.g. v26.13.1)")
-    parser.add_argument("--triplet", required=True, choices=("win-x64", "win-arm64", "linux-x64", "linux-arm64"))
+    parser.add_argument("--triplet", required=True,
+                        choices=("win-x64", "win-arm64", "linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"))
     parser.add_argument("--stdlib", default="system", choices=("system", "libcxx"), help="C++ stdlib variant")
     parser.add_argument("--abi-namespace", default="", help="libc++ ABI namespace when --stdlib=libcxx")
     parser.add_argument("--out-dir", required=True, type=Path, help="Output directory for archives")
@@ -313,6 +357,7 @@ def main() -> int:
     stage_sym.mkdir(parents=True, exist_ok=True)
 
     is_windows = triplet.startswith("win-")
+    is_macos = triplet.startswith("darwin-")
     soname = ""
 
     if is_windows:
@@ -323,6 +368,9 @@ def main() -> int:
         shutil.copy2(dll_path, stage_sdk / "bin" / "libnode.dll")
         shutil.copy2(lib_path, stage_sdk / "lib" / "libnode.lib")
         shutil.copy2(pdb_path, stage_sym / "bin" / "libnode.pdb")
+    elif is_macos:
+        src_dylib = find_macos_dylib(node_dir)
+        soname = stage_macos_dylib(src_dylib, stage_sdk / "lib")
     else:
         src_so = find_linux_shared_object(node_dir)
         soname = split_linux_debug_symbols(src_so, stage_sdk / "lib", stage_sym / "lib")
