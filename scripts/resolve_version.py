@@ -224,11 +224,13 @@ def build_matrix(
         "darwin-arm64": {
             "triplet": "darwin-arm64",
             "os": "macos",
+            # Built on the Intel runner via cross-compilation: many accounts don't have the
+            # arm64 macOS runner image available, while macos-13 (Intel) is broadly supported.
             "arch": "arm64",
-            "runner": "macos-14",
+            "runner": "macos-13",
             "archive_ext": "tar.gz",
             "cmake_arch": "",
-            "can_run_smoke": True,
+            "can_run_smoke": False,
         },
     }
 

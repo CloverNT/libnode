@@ -227,11 +227,19 @@ jobs:
           CXXFLAGS: "-g1"
         run: |
           cd node-src
+          host="$(uname -m)"            # x86_64 on macos-13
+          cross=""
+          if { [ "$host" = "x86_64" ] && [ "${{ matrix.arch }}" = "arm64" ]; } || \
+             { [ "$host" = "arm64" ]  && [ "${{ matrix.arch }}" = "x64" ];   }; then
+            cross="--cross-compiling"
+            echo "==> cross-compiling ${{ matrix.arch }} on $host host"
+          fi
           ./configure \
             --shared \
             --dest-cpu="${{ matrix.arch }}" \
             --dest-os=mac \
-            --without-npm
+            --without-npm \
+            $cross
           make -j"$(sysctl -n hw.ncpu)"
 
       - name: Build libnode.dll and libnode.pdb (Windows)
