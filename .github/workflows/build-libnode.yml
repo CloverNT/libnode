@@ -228,11 +228,22 @@ jobs:
         run: |
           cd node-src
           host="$(uname -m)"            # x86_64 on macos-13
+          case "${{ matrix.arch }}" in arm64) target_arch=arm64 ;; *) target_arch=x86_64 ;; esac
           cross=""
-          if { [ "$host" = "x86_64" ] && [ "${{ matrix.arch }}" = "arm64" ]; } || \
-             { [ "$host" = "arm64" ]  && [ "${{ matrix.arch }}" = "x64" ];   }; then
-            cross="--cross-compiling"
-            echo "==> cross-compiling ${{ matrix.arch }} on $host host"
+          if { [ "$host" = "x86_64" ] && [ "$target_arch" = "arm64" ]; } || \
+             { [ "$host" = "arm64" ]  && [ "$target_arch" = "x86_64" ]; }; then
+            # Cross-compiling (e.g. arm64 on an Intel runner, since arm64 macOS runners are not
+            # always available). Two things are needed for the bundled deps to build:
+            #  * --cross-compiling so host tools (mksnapshot) are built for the host, and
+            #    --openssl-no-asm because OpenSSL's ARM capability asm otherwise errors
+            #    ("unsupported ARM architecture") under gyp cross-compilation;
+            #  * -arch <target> forced onto the TARGET compiles (CFLAGS/CXXFLAGS/LDFLAGS) so
+            #    deps like zlib get __ARM_ARCH / NEON correctly (host tools keep the native arch).
+            cross="--cross-compiling --openssl-no-asm"
+            export CFLAGS="-arch ${target_arch}"
+            export CXXFLAGS="-g1 -arch ${target_arch}"
+            export LDFLAGS="-arch ${target_arch}"
+            echo "==> cross-compiling ${{ matrix.arch }} ($target_arch) on $host host"
           fi
           ./configure \
             --shared \
