@@ -253,15 +253,30 @@ def build_matrix(
             }
         )
 
+    system_variant = {
+        "variant": "system",
+        "stdlib": "system",
+        "abi_namespace": "",
+        "artifact_suffix": "",
+    }
+
     matrix: list[dict[str, Any]] = []
     for variant in variants:
         for t in triplets:
-            # macOS ships only the system-libc++ variant: the system C++ runtime there already
-            # IS libc++, and no __Cr prebuilt libc++ is produced for Darwin.
-            if t.startswith("darwin-") and variant["stdlib"] != "system":
+            # macOS is handled separately below: it has only the system-libc++ variant (its
+            # system C++ runtime already IS libc++; no __Cr prebuild exists for Darwin).
+            if t.startswith("darwin-"):
                 continue
             entry = dict(base_specs[t])
             entry.update(variant)
+            matrix.append(entry)
+
+    # Always emit the darwin system build when darwin is requested, independent of the stdlib
+    # input — otherwise a default dispatch with stdlib=libcxx would silently drop all macOS jobs.
+    for t in triplets:
+        if t.startswith("darwin-"):
+            entry = dict(base_specs[t])
+            entry.update(system_variant)
             matrix.append(entry)
     return matrix
 
