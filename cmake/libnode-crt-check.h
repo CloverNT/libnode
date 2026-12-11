@@ -40,7 +40,9 @@ static_assert(
     "_LIBCPP_ABI_NAMESPACE does not match the downloaded libnode package!");
 #endif
 #elif defined(_LIBNODE_EXPECTED_SYSTEM_STL)
-#if defined(_LIBCPP_VERSION)
+// On Apple platforms the system C++ runtime IS LLVM libc++ (libc++.1.dylib), so a defined
+// _LIBCPP_VERSION is expected for a "system" package and must not be treated as a mismatch.
+#if defined(_LIBCPP_VERSION) && !defined(__APPLE__)
 #error                                                                         \
     "[libnode] C++ stdlib ABI mismatch: This target is compiling with LLVM libc++, but the system-STL (MSVC / libstdc++) libnode package was selected. Set LIBNODE_ABI_NAMESPACE (or include use-libcxx.cmake before FetchContent_MakeAvailable(libnode))."
 #endif

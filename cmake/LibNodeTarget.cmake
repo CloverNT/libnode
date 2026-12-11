@@ -106,6 +106,34 @@ function(libnode_create_imported_target sdk_root triplet)
     else()
       set(LIBNODE_SYMBOL_FILE "" CACHE INTERNAL "Path to libnode debug symbol file")
     endif()
+  elseif(triplet MATCHES "^darwin-")
+    # macOS: a single libnode dylib (install_name @rpath/libnode.dylib); the consumer gets an
+    # @loader_path rpath via libnode_copy_runtime. System libc++ is the only ABI here.
+    if(NOT "${LIBNODE_SONAME}" STREQUAL "" AND EXISTS "${sdk_root}/lib/${LIBNODE_SONAME}")
+      set(_dylib_path "${sdk_root}/lib/${LIBNODE_SONAME}")
+    else()
+      file(GLOB _dylib_candidates "${sdk_root}/lib/libnode.*.dylib" "${sdk_root}/lib/libnode.dylib")
+      if(_dylib_candidates)
+        list(GET _dylib_candidates 0 _dylib_path)
+      else()
+        message(FATAL_ERROR "[libnode] Missing libnode dylib in '${sdk_root}/lib'")
+      endif()
+    endif()
+
+    set_target_properties(libnode::libnode PROPERTIES IMPORTED_LOCATION "${_dylib_path}")
+
+    find_package(Threads REQUIRED)
+    target_link_libraries(libnode::libnode INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+    target_compile_definitions(libnode::libnode INTERFACE _FILE_OFFSET_BITS=64)
+
+    if(NOT LIBNODE_SKIP_ABI_CHECK)
+      target_compile_options(libnode::libnode INTERFACE
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${_crt_header}\">"
+      )
+    endif()
+
+    set(LIBNODE_RUNTIME_LIBRARY "${_dylib_path}" CACHE INTERNAL "Path to libnode runtime shared library")
+    set(LIBNODE_SYMBOL_FILE "" CACHE INTERNAL "Path to libnode debug symbol file")
   else()
     if(NOT "${LIBNODE_SONAME}" STREQUAL "" AND EXISTS "${sdk_root}/lib/${LIBNODE_SONAME}")
       set(_so_path "${sdk_root}/lib/${LIBNODE_SONAME}")
@@ -186,6 +214,17 @@ function(libnode_copy_runtime target_name)
         VERBATIM
       )
     endif()
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set_property(TARGET "${target_name}" APPEND PROPERTY BUILD_RPATH "@loader_path")
+    set_property(TARGET "${target_name}" APPEND PROPERTY INSTALL_RPATH "@loader_path")
+    # libnode's install_name is @rpath/libnode.dylib, so it must sit next to the consumer.
+    add_custom_command(TARGET "${target_name}" POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${LIBNODE_RUNTIME_LIBRARY}"
+        "$<TARGET_FILE_DIR:${target_name}>"
+      COMMENT "[libnode] Copying libnode.dylib to output directory of ${target_name}"
+      VERBATIM
+    )
   elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET "${target_name}" APPEND PROPERTY BUILD_RPATH "$ORIGIN")
     set_property(TARGET "${target_name}" APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
