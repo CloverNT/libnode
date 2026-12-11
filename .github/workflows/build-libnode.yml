@@ -227,18 +227,20 @@ jobs:
           CXXFLAGS: "-g1"
         run: |
           cd node-src
-          host="$(uname -m)"            # x86_64 on macos-13
+          # Default: build natively - darwin-x64 runs on a standard Intel runner (macos-*-intel)
+          # and darwin-arm64 on a standard Apple Silicon runner (macos-26 / macos-15), so host
+          # arch == target arch and no cross-compilation happens.
+          host="$(uname -m)"
           case "${{ matrix.arch }}" in arm64) target_arch=arm64 ;; *) target_arch=x86_64 ;; esac
           cross=""
           if { [ "$host" = "x86_64" ] && [ "$target_arch" = "arm64" ]; } || \
              { [ "$host" = "arm64" ]  && [ "$target_arch" = "x86_64" ]; }; then
-            # Cross-compiling (e.g. arm64 on an Intel runner, since arm64 macOS runners are not
-            # always available). Two things are needed for the bundled deps to build:
-            #  * --cross-compiling so host tools (mksnapshot) are built for the host, and
-            #    --openssl-no-asm because OpenSSL's ARM capability asm otherwise errors
-            #    ("unsupported ARM architecture") under gyp cross-compilation;
-            #  * -arch <target> forced onto the TARGET compiles (CFLAGS/CXXFLAGS/LDFLAGS) so
-            #    deps like zlib get __ARM_ARCH / NEON correctly (host tools keep the native arch).
+            # Fallback only when a job is pinned to a runner of the other arch (e.g. after Intel
+            # macOS runners retire ~2027, or an account without arm64 runners). Cross-compiling
+            # the bundled deps needs: --cross-compiling (host-built mksnapshot) + --openssl-no-asm
+            # (OpenSSL ARM asm errors "unsupported ARM architecture" under gyp cross), and -arch
+            # <target> forced onto the TARGET compiles so deps like zlib get __ARM_ARCH / NEON
+            # (host tools keep the native arch). Validated producing an arm64 libnode on an x64 host.
             cross="--cross-compiling --openssl-no-asm"
             export CFLAGS="-arch ${target_arch}"
             export CXXFLAGS="-g1 -arch ${target_arch}"

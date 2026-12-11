@@ -212,11 +212,14 @@ def build_matrix(
             "cmake_arch": "",
             "can_run_smoke": True,
         },
+        # macOS standard runners (per GitHub docs): arm64 = macos-15 / macos-26 / macos-latest
+        # (native Apple Silicon); Intel = macos-15-intel / macos-26-intel (standard x64, available
+        # until ~Aug 2027). macos-13 and macos-14 are retired. Both arches build natively here.
         "darwin-x64": {
             "triplet": "darwin-x64",
             "os": "macos",
             "arch": "x64",
-            "runner": "macos-13",
+            "runner": "macos-26-intel",
             "archive_ext": "tar.gz",
             "cmake_arch": "",
             "can_run_smoke": True,
@@ -224,13 +227,11 @@ def build_matrix(
         "darwin-arm64": {
             "triplet": "darwin-arm64",
             "os": "macos",
-            # Built on the Intel runner via cross-compilation: many accounts don't have the
-            # arm64 macOS runner image available, while macos-13 (Intel) is broadly supported.
             "arch": "arm64",
-            "runner": "macos-13",
+            "runner": "macos-26",
             "archive_ext": "tar.gz",
             "cmake_arch": "",
-            "can_run_smoke": False,
+            "can_run_smoke": True,
         },
     }
 
